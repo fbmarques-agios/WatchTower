@@ -28,11 +28,13 @@
 #include <WiFiUdp.h>
 #include <ArduinoMDNS.h>
 #include <time.h>
+#include <math.h>
 #include <esp_sntp.h>
 #include "customJS.h"
 #ifndef UNIT_TEST
 #include <M5Unified.h>  // LCD + AXP192 do M5StickC Plus
 #include "driver/gpio.h" // gpio_set_drive_capability (limita a corrente da antena)
+#include "driver/ledc.h" // LEDC direto do ESP-IDF: hpoint para o acionamento bipolar
 #else
 // Native test build (env:native, -D UNIT_TEST): stub the embedded-only
 // dependencies so test_bootstrap.cpp can include WatchTower.ino.
@@ -42,6 +44,16 @@ static inline int gpio_set_drive_capability(gpio_num_t, gpio_drive_cap_t) { retu
 #ifndef constrain
 #define constrain(x, a, b) ((x) < (a) ? (a) : ((x) > (b) ? (b) : (x)))
 #endif
+// LEDC (ESP-IDF) stubs: the native build only exercises the pure math.
+typedef int ledc_mode_t;
+typedef int ledc_timer_t;
+typedef int ledc_channel_t;
+#define LEDC_HIGH_SPEED_MODE 0
+#define LEDC_TIMER_3 3
+#define LEDC_CHANNEL_6 6
+#define LEDC_CHANNEL_7 7
+static inline int ledc_set_duty_with_hpoint(ledc_mode_t, ledc_channel_t, uint32_t, uint32_t) { return 0; }
+static inline int ledc_update_duty(ledc_mode_t, ledc_channel_t) { return 0; }
 #endif
 
 // Flip to false to disable the built-in web ui.
@@ -60,7 +72,35 @@ const int PIN_ANTENNA = 26;
 //   3 = maximo     (~40 mA)  -- USE SOMENTE com resistor ~100 ohm em serie
 // Sem resistor em serie, use no maximo o nivel 2. Mais voltas na bobina
 // ajudam mais (e com mais seguranca) do que aumentar este nivel.
-const int ANTENNA_DRIVE_LEVEL = 3;
+// Com a ponte-H (TB6612) o GPIO so aciona uma entrada logica, entao o nivel
+// 2 (padrao do ESP32) basta. O nivel 3 so fazia sentido com a bobina direto no pino.
+const int ANTENNA_DRIVE_LEVEL = 2;
+
+// Segundo pino da antena para acionamento BIPOLAR da ponte-H.
+// Com dois pinos, PIN_ANTENNA vai em AIN1 e PIN_ANTENNA_B em AIN2 (PWMA fixo em 3V3).
+// Os dois pulsam em contrafase (meio ciclo cada), entao a bobina ve +V e -V:
+// tensao media zero, sem corrente continua aquecendo o chip e saturando o ferrite.
+// -1 = modo antigo de um pino so (unipolar; GPIO no PWMA ou direto na bobina).
+// M5StickC Plus: G25 no header superior (compartilha o pino fisico com G36,
+// que o firmware deixa como entrada flutuante).
+#ifndef PIN_ANTENNA_B_DEFAULT
+#define PIN_ANTENNA_B_DEFAULT -1
+#endif
+const int PIN_ANTENNA_B = PIN_ANTENNA_B_DEFAULT;
+
+// Potencia em passos de 3 dB: nivel 0 = maximo, 1 = -3 dB, 2 = -6 dB ...
+// Hipotese em teste: campo forte demais satura o receptor do relogio.
+// O nivel 2 no modo bipolar da mais ou menos a mesma amplitude de 60 kHz que a
+// montagem unipolar antiga dava no maximo, so que sem DC.
+// No M5StickC Plus o botao frontal (M5) troca o nivel em tempo real.
+const int POWER_LEVEL_COUNT = 8;   // 0 .. -21 dB
+const int DEFAULT_POWER_LEVEL = 2; // -6 dB
+
+// Profundidade da modulacao no nivel "baixo" do WWVB.
+// O WWVB real reduz a portadora 17 dB (fica ~14% da amplitude), nao desliga.
+// O botao lateral do M5StickC Plus alterna entre -17 dB e portadora desligada (OOK),
+// para comparar os dois na pratica.
+const double WWVB_LOW_DB = 17.0;
 
 // Set to your timezone.
 // This is needed for computing DST if applicable
@@ -96,6 +136,8 @@ WiFiManager wifiManager;
 WiFiUDP udp;
 MDNS mdns(udp);
 bool logicValue = 0; // TODO rename
+int powerLevel = DEFAULT_POWER_LEVEL;
+bool carrierOffWhenLow = false; // false = -17 dB (spec), true = OOK (firmware antigo)
 struct timeval lastSync;
 WWVB_T broadcast[60];
 
@@ -129,6 +171,8 @@ uint16_t ui_last_sync;
 // Inicializa o display e desenha o cabecalho fixo.
 void displayInit() {
   auto cfg = M5.config();
+  cfg.internal_spk = false; // nada de buzzer/mic disputando LEDC ou I2S com a antena
+  cfg.internal_mic = false;
   M5.begin(cfg);
   M5.Display.setRotation(1);            // horizontal: 240 x 135
   M5.Display.fillScreen(C_BLACK);
@@ -153,6 +197,45 @@ void displayStatus(const char* line1, const char* line2, uint16_t color) {
   M5.Display.print(line2);
 }
 
+// Definidas mais abaixo, no bloco da antena.
+void antennaStatusText(char* out, size_t len);
+void applyAntennaOutput();
+
+// Linha de estado da antena: potencia e profundidade da modulacao.
+void displayAntenna() {
+  char b[24];
+  antennaStatusText(b, sizeof(b));
+  M5.Display.setTextSize(2);
+  M5.Display.setTextColor(C_YELLOW, C_BLACK);
+  M5.Display.setCursor(6, 98);
+  M5.Display.print(b);
+}
+
+// Botoes do M5StickC Plus: frontal (A) troca a potencia, lateral (B) a modulacao.
+// Lidos no maximo a cada 20 ms para nao segurar o loop no I2C.
+void handleButtons() {
+  static unsigned long lastPoll = 0;
+  if (millis() - lastPoll < 20) return;
+  lastPoll = millis();
+  M5.update();
+  bool changed = false;
+  if (M5.BtnA.wasPressed()) {
+    powerLevel = (powerLevel + 1) % POWER_LEVEL_COUNT;
+    changed = true;
+  }
+  if (M5.BtnB.wasPressed()) {
+    carrierOffWhenLow = !carrierOffWhenLow;
+    changed = true;
+  }
+  if (changed) {
+    applyAntennaOutput();
+    char b[24];
+    antennaStatusText(b, sizeof(b));
+    Serial.printf("Antena: %s\n", b);
+    displayAntenna();
+  }
+}
+
 // Mostra o estado de operacao: data, hora grande e IP (chamado 1x/seg).
 void displayRunning(const struct tm* lt) {
   static bool first = true;
@@ -160,10 +243,11 @@ void displayRunning(const struct tm* lt) {
     M5.Display.fillRect(0, 30, 240, 105, C_BLACK);
     M5.Display.setTextSize(2);
     M5.Display.setTextColor(C_CYAN, C_BLACK);
-    M5.Display.setCursor(6, 110);
+    M5.Display.setCursor(6, 118);
     M5.Display.print(WiFi.localIP().toString().c_str());
     first = false;
   }
+  displayAntenna();
   char b[32];
   strftime(b, sizeof(b), "%a %d/%m/%Y", lt);
   M5.Display.setTextSize(2);
@@ -182,6 +266,8 @@ void displayRunning(const struct tm* lt) {
 void displayInit() {}
 void displayStatus(const char*, const char*, uint16_t) {}
 void displayRunning(const struct tm*) {}
+void displayAntenna() {}
+void handleButtons() {}
 #endif
 
 // A callback that tracks when we last sync'ed the
@@ -198,10 +284,96 @@ void accesspointCallback(WiFiManager*) {
   displayStatus("Configure o WiFi", "rede: WatchTower", C_YELLOW);
 }
 
-// Convert a logical bit into a PWM pulse width.
-// Returns 50% duty cycle (128) for high, 0% for low
-static inline short dutyCycle(bool logicValue) {
-  return logicValue ? (256*0.5) : 0; // 128 == 50% duty cycle
+// ===== Antena: portadora de 60 kHz com amplitude controlada =====
+// LEDC do ESP-IDF, 10 bits (periodo de 1024 ticks). O canal A pulsa no inicio do
+// periodo, o canal B (se houver) no meio. A amplitude da componente de 60 kHz
+// de um pulso de largura w num periodo T e proporcional a sin(pi*w/T), maxima
+// em w = T/2 (onda quadrada). Logo, para amplitude relativa a: w = T/pi * asin(a).
+const uint32_t ANT_PERIOD_TICKS = 1024;
+const uint32_t ANT_HALF_TICKS = ANT_PERIOD_TICKS / 2;
+const ledc_mode_t ANT_LEDC_MODE = LEDC_HIGH_SPEED_MODE;
+const ledc_timer_t ANT_LEDC_TIMER = LEDC_TIMER_3;     // longe dos timers usados pela API ledc do Arduino
+const ledc_channel_t ANT_LEDC_CH_A = LEDC_CHANNEL_6;
+const ledc_channel_t ANT_LEDC_CH_B = LEDC_CHANNEL_7;
+
+// Amplitude relativa (0..1) de um nivel de potencia (passos de 3 dB).
+double powerLevelAmplitude(int level) {
+  level = constrain(level, 0, POWER_LEVEL_COUNT - 1);
+  return pow(10.0, -3.0 * level / 20.0);
+}
+
+// Largura de pulso (em ticks) que gera a amplitude relativa pedida.
+// Limitada a meio periodo menos 1 tick, para os canais A e B nunca se sobreporem.
+uint32_t pulseTicksForAmplitude(double amplitude) {
+  if (amplitude <= 0.0) return 0;
+  if (amplitude > 1.0) amplitude = 1.0;
+  long ticks = lround(ANT_PERIOD_TICKS / M_PI * asin(amplitude));
+  if (ticks < 0) ticks = 0;
+  if (ticks > (long)ANT_HALF_TICKS - 1) ticks = ANT_HALF_TICKS - 1;
+  return (uint32_t)ticks;
+}
+
+// Amplitude a transmitir para um nivel logico do WWVB (alto = portadora cheia).
+double carrierAmplitude(bool logicHigh, int level, bool carrierOff) {
+  const double high = powerLevelAmplitude(level);
+  if (logicHigh) return high;
+  return carrierOff ? 0.0 : high * pow(10.0, -WWVB_LOW_DB / 20.0);
+}
+
+void antennaSetAmplitude(double amplitude) {
+  const uint32_t w = pulseTicksForAmplitude(amplitude);
+  ledc_set_duty_with_hpoint(ANT_LEDC_MODE, ANT_LEDC_CH_A, w, 0);
+  ledc_update_duty(ANT_LEDC_MODE, ANT_LEDC_CH_A);
+  if (PIN_ANTENNA_B >= 0) {
+    ledc_set_duty_with_hpoint(ANT_LEDC_MODE, ANT_LEDC_CH_B, w, ANT_HALF_TICKS);
+    ledc_update_duty(ANT_LEDC_MODE, ANT_LEDC_CH_B);
+  }
+}
+
+void applyAntennaOutput() {
+  antennaSetAmplitude(carrierAmplitude(logicValue, powerLevel, carrierOffWhenLow));
+}
+
+#ifndef UNIT_TEST
+// Configura timer e canais LEDC. O canal B so existe no modo bipolar.
+void antennaBegin() {
+  ledc_timer_config_t timer = {};
+  timer.speed_mode = ANT_LEDC_MODE;
+  timer.duty_resolution = LEDC_TIMER_10_BIT;
+  timer.timer_num = ANT_LEDC_TIMER;
+  timer.freq_hz = KHZ_60;
+  timer.clk_cfg = LEDC_USE_APB_CLK; // 80 MHz / (60 kHz * 1024) = divisor fracionario 1,30
+  ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+  ledc_channel_config_t ch = {};
+  ch.speed_mode = ANT_LEDC_MODE;
+  ch.timer_sel = ANT_LEDC_TIMER;
+  ch.intr_type = LEDC_INTR_DISABLE;
+  ch.duty = 0;
+
+  ch.gpio_num = PIN_ANTENNA;
+  ch.channel = ANT_LEDC_CH_A;
+  ch.hpoint = 0;
+  ESP_ERROR_CHECK(ledc_channel_config(&ch));
+
+  if (PIN_ANTENNA_B >= 0) {
+    ch.gpio_num = PIN_ANTENNA_B;
+    ch.channel = ANT_LEDC_CH_B;
+    ch.hpoint = ANT_HALF_TICKS;
+    ESP_ERROR_CHECK(ledc_channel_config(&ch));
+  }
+}
+#else
+void antennaBegin() {}
+#endif
+
+// Texto curto do estado da antena, para LCD e serial. Ex.: "-6dB  mod-17dB"
+void antennaStatusText(char* out, size_t len) {
+  if (carrierOffWhenLow) {
+    snprintf(out, len, "%ddB mod OOK  ", -3 * powerLevel);
+  } else {
+    snprintf(out, len, "%ddB mod-%ddB ", -3 * powerLevel, (int)WWVB_LOW_DB);
+  }
 }
 
 static inline int is_leap_year(int year) {
@@ -223,6 +395,12 @@ void setup() {
   displayStatus("Iniciando...", "", C_WHITE);
 
   pinMode(PIN_ANTENNA, OUTPUT);
+  if (PIN_ANTENNA_B >= 0) {
+    // G25 e G36 sao o mesmo pino fisico no M5StickC Plus: G36 fica flutuante.
+    if (PIN_ANTENNA_B == 25) pinMode(36, INPUT);
+    pinMode(PIN_ANTENNA_B, OUTPUT);
+    digitalWrite(PIN_ANTENNA_B, 0);
+  }
   if( pixel ) {
     pixel->begin();
     pixel->setBrightness(LED_BRIGHTNESS); // very dim
@@ -291,12 +469,22 @@ void setup() {
   Serial.println("Got the time from NTP");
   displayStatus("Sincronizado!", "Transmitindo...", C_GREEN);
 
-  // Start the 60khz carrier signal using 8-bit (0-255) resolution
-  ledcAttach(PIN_ANTENNA, KHZ_60, 8);
+  // Inicia a portadora de 60 kHz (LEDC, 10 bits; bipolar se PIN_ANTENNA_B >= 0)
+  antennaBegin();
+  applyAntennaOutput();
+  {
+    char b[24];
+    antennaStatusText(b, sizeof(b));
+    Serial.printf("Antena: %s (%s)\n", b, PIN_ANTENNA_B >= 0 ? "bipolar" : "unipolar");
+  }
 
-  // Ajusta a forca de saida do pino da antena (ver ANTENNA_DRIVE_LEVEL).
+  // Ajusta a forca de saida dos pinos da antena (ver ANTENNA_DRIVE_LEVEL).
   gpio_set_drive_capability((gpio_num_t)PIN_ANTENNA,
                             (gpio_drive_cap_t)constrain(ANTENNA_DRIVE_LEVEL, 0, 3));
+  if (PIN_ANTENNA_B >= 0) {
+    gpio_set_drive_capability((gpio_num_t)PIN_ANTENNA_B,
+                              (gpio_drive_cap_t)constrain(ANTENNA_DRIVE_LEVEL, 0, 3));
+  }
 
   // green means go
   if( pixel ) {
@@ -310,6 +498,7 @@ void setup() {
 
 void loop() {
   mdns.run();
+  handleButtons();
 
   struct timeval now; // current time in seconds / millis
   struct tm buf_now_utc; // current time in UTC
@@ -348,7 +537,7 @@ void loop() {
 
   // --- UI UPDATE LOGIC ---
   if( logicValue != prevLogicValue ) {
-    ledcWrite(PIN_ANTENNA, dutyCycle(logicValue));  // Update the duty cycle of the PWM
+    applyAntennaOutput();  // portadora cheia ou reduzida (-17 dB / desligada)
 
     // light up the pixel if desired
     if( pixel ) {

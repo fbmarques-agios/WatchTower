@@ -95,7 +95,7 @@ Se o TB6612 fica frio durante operação, ele não está empurrando corrente. Pr
 - VM não tem 5V
 - Algum jumper de controle solto
 
-Meça com o multímetro: STBY, AIN1, VCC, VM devem todos estar nas tensões certas.
+Meça com o multímetro: STBY, PWMA, VCC, VM devem todos estar nas tensões certas.
 
 ---
 
@@ -166,7 +166,8 @@ Use a protoboard pra testar sem comprometer. Esta tabela é o esquema final:
 | `3V3` | Trilho `+` esquerdo (será o 3V3) | Alimenta a lógica |
 | `5V` | Trilho `+` direito (será o 5V) | Alimenta a ponte-H |
 | `GND` | Trilho `-` esquerdo (será o GND) | Terra |
-| `G26` | Pino **PWMA** do TB6612 | Sinal de 60 kHz |
+| `G26` | Pino **AIN1** do TB6612 | Meio ciclo positivo de 60 kHz |
+| `G25` (pino `G36/G25`) | Pino **AIN2** do TB6612 | Meio ciclo negativo de 60 kHz |
 
 **Jumpers do TB6612 (entre pinos da placa):**
 
@@ -176,12 +177,19 @@ Use a protoboard pra testar sem comprometer. Esta tabela é o esquema final:
 | **VCC** | Trilho 3V3 | Alimentação da lógica |
 | **GND** (qualquer um) | Trilho GND | Terra |
 | **STBY** | Trilho 3V3 | **Acorda o chip** (sem isso ele dorme!) |
-| **AIN1** | Trilho 3V3 | Direção "forward" |
-| **AIN2** | Trilho GND | Direção "forward" |
+| **PWMA** | Trilho 3V3 | Habilita o canal A o tempo todo |
 
 **Antena de ferrite:**
 - Os dois fios da bobina → pinos **AO1** e **AO2** do TB6612.
 - ⚠️ **Use jumpers (ponta fêmea segura o fio fino)** — não enfie o fio fino direto no furo da protoboard, não faz contato.
+
+> **Por que bipolar (mudança de nov/2026).** A ligação antiga (PWM no PWMA, AIN1 em 3V3, AIN2 no GND) só empurrava corrente num sentido: a bobina via 2,5 V médios e só a resistência do fio limitava a corrente contínua. Isso esquentava o TB6612 e podia saturar o ferrite. Com G26 e G25 em contrafase a tensão média na bobina é zero.
+
+### Controles no M5StickC Plus
+
+- **Botão frontal (M5):** troca a potência em passos de 3 dB, de 0 a -21 dB. Começa em -6 dB.
+- **Botão lateral:** alterna a modulação entre -17 dB (como o WWVB real) e portadora desligada (OOK, como o firmware antigo).
+- A linha amarela da tela mostra o estado atual, por exemplo `-6dB mod-17dB`. Os ajustes não ficam salvos: ao religar, volta ao padrão.
 
 ### Fase 4: ⚠️ Verificação com multímetro (ANTES de testar)
 
@@ -194,8 +202,8 @@ Antes de ligar o relógio no circuito, mede com o multímetro (configuração: `
 | Pino VCC do TB6612 | ~3,3 V |
 | Pino VM do TB6612 | ~5,0 V |
 | **Pino STBY do TB6612** | **~3,3 V** ⚡ crítico! |
-| Pino AIN1 do TB6612 | ~3,3 V |
-| Pino AIN2 do TB6612 | ~0 V |
+| Pino PWMA do TB6612 | ~3,3 V |
+| Pinos AIN1 e AIN2 (com o firmware transmitindo) | entre 0 e 1,6 V cada (média do PWM; varia com a potência) |
 
 **Se algum estiver muito diferente, AJUSTE antes de prosseguir.** Foi nosso bloqueio principal: STBY estava em 0,6 V (chip dormindo) por causa de um plugue solto. Sem o multímetro, levaríamos dias pra achar.
 
@@ -207,6 +215,17 @@ Antes de ligar o relógio no circuito, mede com o multímetro (configuração: `
    - Gire a coroa até o ponteiro dos segundos apontar a **posição 57** (= UTC-3 = WWVB).
    - Empurre a coroa pra posição 0.
 3. **Horário de verão em STD MA** (manual / standard time): nosso firmware transmite "sem DST".
+
+### Fase 5b: Configurar o Casio G-Shock Multiband 6 (ex.: GW-9300 Mudman, módulo 3260)
+
+Com a cidade-sede em **RIO** o Casio não recebe sinal nenhum: o manual diz que fora das cidades cobertas a hora é ajustada à mão.
+
+1. Cidade-sede **HALIFAX** (HFX, UTC-4). Halifax está na lista de cidades que recebem WWVB.
+2. Horário de verão em **On** (manual, não AUTO). UTC-4 + 1 h = UTC-3 = hora de Brasília.
+3. Recepção manual: em modo Timekeeping, segure **E** até o indicador piscar. Leva de 3 a 8 minutos (até 16).
+4. A antena do Casio fica do **lado das 12 h**: alinhe esse lado com o bastão de ferrite.
+
+> Ainda não testado: se o Casio voltar para UTC-4 depois de receber (obedecendo os bits de DST do sinal), avise numa issue.
 
 ### Fase 6: Recepção!
 
@@ -235,7 +254,7 @@ A cada segundo, calcula qual bit transmitir do quadro WWVB
 ledcWrite(GPIO26, 50% duty quando bit=1, 0% quando bit=0)
    → 60 kHz modulado em amplitude com o quadro WWVB
    ↓
-GPIO26 → PWMA do TB6612 (entrada de controle)
+GPIO26 → AIN1 e GPIO25 → AIN2 do TB6612, em contrafase (acionamento bipolar)
    ↓
 TB6612 amplifica para ±5V e empurra a bobina
    ↓

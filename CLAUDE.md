@@ -82,7 +82,16 @@ git config core.hooksPath .githooks
 - **No NeoPixel** — `pixel = NULL` (the `#ifdef PIN_NEOPIXEL` falls through). All pixel calls are already guarded with `if(pixel)`, so nothing else changes.
 - **M5Unified scoping** — only the `m5stickc_plus` env adds `m5stack/M5Unified` to `lib_deps`. The QT Py env is unchanged.
 
+### Antenna carrier (bipolar drive, power levels, modulation depth)
+- Carrier uses the ESP-IDF LEDC driver directly (timer 3, channels 6/7, 10-bit, APB clock), not the Arduino `ledcAttach` API, because bipolar drive needs `hpoint`.
+- `PIN_ANTENNA_B` (build flag `PIN_ANTENNA_B_DEFAULT`, 25 on M5Stick, -1 elsewhere): when set, channel A pulses at the start of each 60 kHz period and channel B at the middle -> TB6612 AIN1/AIN2 in antiphase, PWMA tied to 3V3. Zero average voltage on the coil. The old unipolar wiring (PWM on PWMA, AIN1=H, AIN2=L) put ~2.5 V DC across the coil's wire resistance.
+- G25 shares a physical pin with G36 on the M5StickC Plus; firmware sets G36 to floating input.
+- Amplitude = fundamental of a pulse of width w: sin(pi*w/T). `pulseTicksForAmplitude()` inverts it; capped at T/2-1 so A and B never overlap.
+- `powerLevel` 0..7 = 0..-21 dB in 3 dB steps (default -6 dB). Low WWVB level = -17 dB (spec) or OOK (`carrierOffWhenLow`). M5 buttons: A (front) cycles power, B (side) toggles depth. Not persisted.
+- M5Unified speaker/mic disabled in `displayInit()` so nothing else grabs LEDC/I2S.
+
 ### Antenna drive strength
+- Default is now 2: with the H-bridge the GPIO only drives a logic input.
 - `ANTENNA_DRIVE_LEVEL` (0-3) maps to `GPIO_DRIVE_CAP_0..3` via `gpio_set_drive_capability` called after `ledcAttach`.
 - Approx currents: 0 → ~5 mA, 1 → ~10 mA, 2 → ~20 mA (ESP32 default), 3 → ~40 mA.
 - Level 3 without a series resistor stresses the pin on **low-impedance coils** (air-core hookup wire). Safe with **high-inductance coils** (ferrite rod with many turns — reactance ~100+ Ω at 60 kHz limits current naturally).

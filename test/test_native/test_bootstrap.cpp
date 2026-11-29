@@ -225,6 +225,46 @@ void test_wwvb_frame_encoding(void) {
     }
 }
 
+void test_power_level_amplitude(void) {
+    TEST_ASSERT_FLOAT_WITHIN(1e-9, 1.0, powerLevelAmplitude(0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3, 0.708, powerLevelAmplitude(1)); // -3 dB
+    TEST_ASSERT_FLOAT_WITHIN(1e-3, 0.501, powerLevelAmplitude(2)); // -6 dB
+    // out of range levels are clamped
+    TEST_ASSERT_FLOAT_WITHIN(1e-9, 1.0, powerLevelAmplitude(-5));
+    TEST_ASSERT_FLOAT_WITHIN(1e-9, powerLevelAmplitude(POWER_LEVEL_COUNT - 1), powerLevelAmplitude(99));
+}
+
+void test_pulse_ticks_for_amplitude(void) {
+    TEST_ASSERT_EQUAL_UINT32(0, pulseTicksForAmplitude(0.0));
+    TEST_ASSERT_EQUAL_UINT32(0, pulseTicksForAmplitude(-1.0));
+    // full amplitude = square wave, capped one tick short of half period
+    TEST_ASSERT_EQUAL_UINT32(ANT_HALF_TICKS - 1, pulseTicksForAmplitude(1.0));
+    TEST_ASSERT_EQUAL_UINT32(ANT_HALF_TICKS - 1, pulseTicksForAmplitude(2.0));
+    // -6 dB: asin(0.5) = pi/6 -> 1024/6 = 170.7
+    TEST_ASSERT_EQUAL_UINT32(171, pulseTicksForAmplitude(0.5));
+    // round trip: the fundamental of the generated pulse matches the request within 1%
+    for (int level = 0; level < POWER_LEVEL_COUNT; ++level) {
+        const double a = carrierAmplitude(false, level, false);
+        const double w = pulseTicksForAmplitude(a);
+        const double got = sin(M_PI * w / ANT_PERIOD_TICKS);
+        TEST_ASSERT_FLOAT_WITHIN(0.01 * a + 0.003, a, got);
+    }
+}
+
+void test_carrier_amplitude_modulation_depth(void) {
+    // high level = full power of the selected level
+    TEST_ASSERT_FLOAT_WITHIN(1e-9, 1.0, carrierAmplitude(true, 0, false));
+    // low level = -17 dB (about 14%), as WWVB transmits
+    TEST_ASSERT_FLOAT_WITHIN(1e-3, 0.141, carrierAmplitude(false, 0, false));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3, 0.501 * 0.141, carrierAmplitude(false, 2, false));
+    // OOK mode = carrier off
+    TEST_ASSERT_FLOAT_WITHIN(1e-9, 0.0, carrierAmplitude(false, 0, true));
+    // the low level still produces a non-zero pulse at every power level
+    for (int level = 0; level < POWER_LEVEL_COUNT; ++level) {
+        TEST_ASSERT_TRUE(pulseTicksForAmplitude(carrierAmplitude(false, level, false)) > 0);
+    }
+}
+
 int main(int argc, char **argv) {
     UNITY_BEGIN();
     RUN_TEST(test_setup_completes);
@@ -232,6 +272,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_serial_date_output);
     RUN_TEST(test_wwvb_logic_signal);
     RUN_TEST(test_wwvb_frame_encoding);
+    RUN_TEST(test_power_level_amplitude);
+    RUN_TEST(test_pulse_ticks_for_amplitude);
+    RUN_TEST(test_carrier_amplitude_modulation_depth);
     UNITY_END();
     return 0;
 }
